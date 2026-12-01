@@ -13,10 +13,9 @@ SRC_URI = " \
 PV = "1.0+git${SRCPV}"
 SRCREV = "403f6bac0338426588e4b0165bfb34ba34c476f9"
 
-S = "${WORKDIR}/git"
+S = "${WORKDIR}/git/source-code"
 
-# PAM runtime dependencies.
-# Verify the exact package names in your Yocto build before relying on them.
+# Runtime dependencies for PAM authentication.
 RDEPENDS:${PN} += " \
     libpam \
     pam-plugin-exec \
@@ -26,7 +25,7 @@ do_compile() {
     ${CC} ${CPPFLAGS} ${CFLAGS} \
         -Wall -Wextra \
         -o ${B}/rc522-poll \
-        ${S}/source-code/userspace-application/rc522-poll.c \
+        ${S}/userspace-application/rc522-poll.c \
         ${LDFLAGS}
 }
 
