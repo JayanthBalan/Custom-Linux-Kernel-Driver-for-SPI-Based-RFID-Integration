@@ -1,5 +1,6 @@
 inherit core-image
 CORE_IMAGE_EXTRA_INSTALL += "rc522-driver"
+CORE_IMAGE_EXTRA_INSTALL += "linux"
 CORE_IMAGE_EXTRA_INSTALL += "openssh"
 inherit extrausers
 
