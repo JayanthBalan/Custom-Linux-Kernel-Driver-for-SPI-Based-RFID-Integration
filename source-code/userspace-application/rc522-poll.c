@@ -14,16 +14,25 @@
 #include <sys/types.h>
 
 #define RFID_DEVICE "/dev/rc522"
+#define RFID_UID_FILE "/etc/rc522/authorized_uids"
 #define RFID_LOG_FILE "/var/log/rc522-access.log"
 
-#define RFID_PASS 0x00
-#define RFID_PASS_UID "04A1B2C3"
+/*
+ * Temporary QEMU demonstration fallback.
+ *
+ * 1 = Allow automatic entry if /dev/rc522 cannot be opened.
+ * 0 = Deny authentication if /dev/rc522 cannot be opened.
+ *
+ * Disable this for actual hardware deployment.
+ */
+#define RFID_DEVICE_FALLBACK 1
 
 #define POLL_INTERVAL_MS 5
 #define AUTH_TIMEOUT_SEC 30
 
 #define RFID_BUFFER_SIZE 32
 #define RFID_UID_MAX_LEN 20
+#define USERNAME_MAX_LEN 64
 
 static void sleep_ms(unsigned int milliseconds)
 {
@@ -45,9 +54,29 @@ static double elapsed_seconds(const struct timespec *start)
 {
     struct timespec now;
 
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1)
+        return AUTH_TIMEOUT_SEC;
 
-    return (double)(now.tv_sec - start->tv_sec) + (double)(now.tv_nsec - start->tv_nsec) / 1000000000.0;
+    return (double)(now.tv_sec - start->tv_sec) +
+           (double)(now.tv_nsec - start->tv_nsec) / 1000000000.0;
+}
+
+static int normalize_uid(char *uid)
+{
+    size_t length = strlen(uid);
+    size_t i;
+
+    if (length != 8 && length != 14 && length != 20)
+        return -1;
+
+    for (i = 0; i < length; i++) {
+        if (!isxdigit((unsigned char)uid[i]))
+            return -1;
+
+        uid[i] = (char)toupper((unsigned char)uid[i]);
+    }
+
+    return 0;
 }
 
 static int parse_uid(char *buffer, char *uid)
@@ -55,7 +84,6 @@ static int parse_uid(char *buffer, char *uid)
     char *start;
     char *end;
     size_t length;
-    size_t i;
 
     buffer[strcspn(buffer, "\r\n")] = '\0';
 
@@ -63,38 +91,96 @@ static int parse_uid(char *buffer, char *uid)
         return -1;
 
     start = buffer + 4;
-    length = strlen(start);
 
-    if (length != 8 && length != 14 && length != 20)
+    /* Reject leading or trailing whitespace in the UID. */
+    if (*start == '\0' || isspace((unsigned char)*start))
         return -1;
+
+    length = strlen(start);
 
     if (length > RFID_UID_MAX_LEN)
         return -1;
 
-    for (i = 0; i < length; i++) {
-        if (!isxdigit((unsigned char)start[i]))
-            return -1;
+    memcpy(uid, start, length + 1);
 
-        start[i] = (char)toupper((unsigned char)start[i]);
+    end = uid + length;
+    *end = '\0';
+
+    return normalize_uid(uid);
+}
+
+/*
+ * Find an exact username + UID combination in authorized_uids.
+ *
+ * File format:
+ * username UID
+ *
+ * Returns:
+ *   1  Authorized
+ *   0  Not authorized
+ *  -1  File/configuration error
+ */
+static int is_authorized(const char *username, const char *uid)
+{
+    FILE *file;
+    char *line = NULL;
+    size_t line_capacity = 0;
+    ssize_t line_length;
+    char file_username[USERNAME_MAX_LEN];
+    char file_uid[RFID_UID_MAX_LEN + 1];
+    char extra;
+    int result = 0;
+
+    file = fopen(RFID_UID_FILE, "r");
+
+    if (file == NULL) {
+        perror("Cannot open authorized UID file");
+        return -1;
     }
 
-    memcpy(uid, start, length);
-    uid[length] = '\0';
+    while ((line_length = getline(&line, &line_capacity, file)) != -1) {
+        char *ptr = line;
 
-    return 0;
+        (void)line_length;
+
+        while (isspace((unsigned char)*ptr))
+            ptr++;
+
+        if (*ptr == '\0' || *ptr == '#')
+            continue;
+
+        /*
+         * Exactly two fields are expected.
+         * A third field makes the line invalid.
+         */
+        if (sscanf(ptr, "%63s %20s %c",
+                   file_username, file_uid, &extra) != 2)
+            continue;
+
+        if (normalize_uid(file_uid) != 0)
+            continue;
+
+        if (strcmp(username, file_username) == 0 &&
+            strcmp(uid, file_uid) == 0) {
+            result = 1;
+            break;
+        }
+    }
+
+    if (ferror(file)) {
+        perror("Error reading authorized UID file");
+        result = -1;
+    }
+
+    free(line);
+    fclose(file);
+
+    return result;
 }
 
-static bool is_authorized(const char *uid)
-{
-#if RFID_PASS == 0x00
-    (void)uid;
-    return true;
-#else
-    return strcmp(uid, RFID_PASS_UID) == 0;
-#endif
-}
-
-static int log_event(const char *uid, bool authorized)
+static int log_event(const char *username,
+                     const char *uid,
+                     const char *status)
 {
     int fd;
     FILE *log_file;
@@ -133,10 +219,8 @@ static int log_event(const char *uid, bool authorized)
         return -1;
     }
 
-    if (fprintf(log_file, "%s UID:%s %s\n",
-                time_buffer,
-                uid,
-                authorized ? "AUTHORIZED" : "REJECTED") < 0) {
+    if (fprintf(log_file, "%s USER:%s UID:%s %s\n",
+                time_buffer, username, uid, status) < 0) {
         fclose(log_file);
         return -1;
     }
@@ -158,25 +242,49 @@ static int log_event(const char *uid, bool authorized)
 int main(void)
 {
     int fd;
+    int authorization;
     ssize_t bytes_read;
+
+    const char *username;
 
     char buffer[RFID_BUFFER_SIZE];
     char uid[RFID_UID_MAX_LEN + 1];
 
     struct timespec start_time;
 
-    printf("RFID authentication required.\n");
+    /*
+     * PAM supplies PAM_USER to pam_exec-launched applications.
+     * Do not authenticate if the username is unavailable.
+     */
+    username = getenv("PAM_USER");
+
+    if (username == NULL || username[0] == '\0') {
+        fprintf(stderr, "PAM username unavailable.\n");
+        return EXIT_FAILURE;
+    }
+
+    printf("RFID authentication required for %s.\n", username);
     printf("Scan your RFID card...\n");
     fflush(stdout);
 
     fd = open(RFID_DEVICE, O_RDONLY | O_CLOEXEC);
 
     if (fd < 0) {
+#if RFID_DEVICE_FALLBACK
+        printf("RFID reader unavailable; using default automatic entry.\n");
+        fflush(stdout);
+        return EXIT_SUCCESS;
+#else
         perror("Cannot open RC522 device");
         return EXIT_FAILURE;
+#endif
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &start_time);
+    if (clock_gettime(CLOCK_MONOTONIC, &start_time) == -1) {
+        perror("clock_gettime");
+        close(fd);
+        return EXIT_FAILURE;
+    }
 
     while (elapsed_seconds(&start_time) < AUTH_TIMEOUT_SEC) {
 
@@ -185,11 +293,10 @@ int main(void)
         bytes_read = read(fd, buffer, sizeof(buffer) - 1);
 
         if (bytes_read < 0) {
-
             if (errno == EINTR)
                 continue;
 
-            perror("RC522 read failed");
+            perror("RC522 read");
             close(fd);
             return EXIT_FAILURE;
         }
@@ -208,24 +315,31 @@ int main(void)
         }
 
         if (parse_uid(buffer, uid) != 0) {
-            fprintf(stderr, "Invalid RC522 response: %s\n", buffer);
+            fprintf(stderr, "Invalid RC522 response.\n");
             close(fd);
             return EXIT_FAILURE;
         }
 
         printf("RFID detected: %s\n", uid);
 
-        bool authorized = is_authorized(uid);
+        authorization = is_authorized(username, uid);
 
-        if (log_event(uid, authorized) != 0) {
-            fprintf(stderr, "Authentication denied: logging failed.\n");
+        if (authorization < 0) {
+            fprintf(stderr, "Authorization configuration unavailable.\n");
+            close(fd);
+            return EXIT_FAILURE;
+        }
+
+        if (log_event(username, uid,
+                      authorization ? "AUTHORIZED" : "REJECTED") != 0) {
+            fprintf(stderr, "Authentication denied: logging unavailable.\n");
             close(fd);
             return EXIT_FAILURE;
         }
 
         close(fd);
 
-        if (authorized) {
+        if (authorization) {
             printf("Access granted.\n");
             return EXIT_SUCCESS;
         }
@@ -240,4 +354,3 @@ int main(void)
 
     return EXIT_FAILURE;
 }
-
