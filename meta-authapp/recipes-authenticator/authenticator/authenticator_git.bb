@@ -11,7 +11,7 @@ SRC_URI = " \
 "
 
 PV = "1.0+git${SRCPV}"
-SRCREV = "403f6bac0338426588e4b0165bfb34ba34c476f9"
+SRCREV = "1df637dd361c50c41dfb2edaea6dc10731e6069b"
 
 S = "${WORKDIR}/git/source-code"
 

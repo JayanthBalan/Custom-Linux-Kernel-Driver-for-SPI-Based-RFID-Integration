@@ -1,6 +1,6 @@
 
 ifeq ($(DEBUG),y)
-    DEBFLAGS = -O -g -DSCULL_DEBUG
+    DEBFLAGS = -O -g -DRC522_DEBUG
 else
     DEBFLAGS = -O2
 endif
@@ -15,16 +15,21 @@ rc522cdev-y := kernel-module/rc522-drive.o
 
 else
 
-# Normal make context: userspace and external module builds.
+# Normal make context.
+KERNELDIR ?= $(KERNEL_SRC)
 KERNELDIR ?= /lib/modules/$(shell uname -r)/build
-PWD := $(shell pwd)
 
-.PHONY: all modules userspace clean
+PWD := $(CURDIR)
+
+.PHONY: all modules modules_install userspace clean
 
 all: modules userspace
 
 modules:
 	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
+
+modules_install:
+	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules_install
 
 userspace: rc522-poll
 

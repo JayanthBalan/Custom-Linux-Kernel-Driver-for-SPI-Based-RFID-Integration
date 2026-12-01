@@ -11,16 +11,13 @@ SRC_URI = " \
 "
 
 PV = "1.0+git${SRCPV}"
-SRCREV = "21d0f0c6fc18fdda3b34d5ce778588d3267c7a94"
+SRCREV = "1df637dd361c50c41dfb2edaea6dc10731e6069b"
 
 S = "${WORKDIR}/git/source-code"
 
 inherit module update-rc.d
 
 # Explicitly build the external module using the staged kernel.
-do_compile() {
-    oe_runmake -C ${STAGING_KERNEL_DIR} M=${S} modules
-}
 
 # Install the driver helper scripts and init script in addition
 # to the kernel module installed by the module class.
