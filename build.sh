@@ -14,6 +14,8 @@ elif [[ $1 == "-qemu" || $2 == "-qemu" || $3 == "-qemu" || $4 == "-qemu" ]]; the
 	CONFLINE=$CONFLINE_qemu
 fi
 
+DISTRO = "aeldfinal"
+
 if [[ -v CONFLINE ]]; then
 	cat conf/local.conf | grep "${CONFLINE}" > /dev/null
 	local_conf_info=$?
