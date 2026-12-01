@@ -23,7 +23,8 @@ PWD := $(CURDIR)
 
 .PHONY: all modules modules_install userspace clean
 
-all: modules userspace
+# Default target for Yocto's module class.
+all: modules
 
 modules:
 	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
@@ -31,6 +32,7 @@ modules:
 modules_install:
 	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules_install
 
+# Optional standalone userspace build.
 userspace: rc522-poll
 
 rc522-poll: userspace-application/rc522-poll.c
