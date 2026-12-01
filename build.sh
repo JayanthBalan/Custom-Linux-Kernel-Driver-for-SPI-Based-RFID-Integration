@@ -6,6 +6,10 @@ git submodule update
 
 source poky/oe-init-build-env "$PWD/build"
 
+if ! grep -q '^DISTRO = "aeldfinal"' conf/local.conf; then
+    echo 'DISTRO = "aeldfinal"' >> conf/local.conf
+fi
+
 CONFLINE_bbb="MACHINE = \"beaglebone-yocto\""
 CONFLINE_qemu="MACHINE = \"qemuarm64\""
 if [[ $1 == "-bbb" || $2 == "-bbb" || $3 == "-bbb" || $4 == "-bbb" ]]; then
@@ -13,8 +17,6 @@ if [[ $1 == "-bbb" || $2 == "-bbb" || $3 == "-bbb" || $4 == "-bbb" ]]; then
 elif [[ $1 == "-qemu" || $2 == "-qemu" || $3 == "-qemu" || $4 == "-qemu" ]]; then
 	CONFLINE=$CONFLINE_qemu
 fi
-
-DISTRO = "aeldfinal"
 
 if [[ -v CONFLINE ]]; then
 	cat conf/local.conf | grep "${CONFLINE}" > /dev/null
