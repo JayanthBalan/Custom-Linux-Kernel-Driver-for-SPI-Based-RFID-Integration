@@ -3,7 +3,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
 #include <ctype.h>
@@ -12,10 +11,10 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/types.h>
+#include <syslog.h>
 
 #define RFID_DEVICE "/dev/rc522"
 #define RFID_UID_FILE "/etc/rc522/authorized_uids"
-#define RFID_LOG_FILE "/var/log/rc522-access.log"
 
 /*
  * Temporary QEMU demonstration fallback.
@@ -82,7 +81,6 @@ static int normalize_uid(char *uid)
 static int parse_uid(char *buffer, char *uid)
 {
     char *start;
-    char *end;
     size_t length;
 
     buffer[strcspn(buffer, "\r\n")] = '\0';
@@ -92,7 +90,6 @@ static int parse_uid(char *buffer, char *uid)
 
     start = buffer + 4;
 
-    /* Reject leading or trailing whitespace in the UID. */
     if (*start == '\0' || isspace((unsigned char)*start))
         return -1;
 
@@ -102,9 +99,6 @@ static int parse_uid(char *buffer, char *uid)
         return -1;
 
     memcpy(uid, start, length + 1);
-
-    end = uid + length;
-    *end = '\0';
 
     return normalize_uid(uid);
 }
@@ -126,15 +120,19 @@ static int is_authorized(const char *username, const char *uid)
     char *line = NULL;
     size_t line_capacity = 0;
     ssize_t line_length;
+
     char file_username[USERNAME_MAX_LEN];
     char file_uid[RFID_UID_MAX_LEN + 1];
     char extra;
+
     int result = 0;
 
     file = fopen(RFID_UID_FILE, "r");
 
     if (file == NULL) {
-        perror("Cannot open authorized UID file");
+        syslog(LOG_ERR,
+               "Cannot open authorized UID file %s: %s",
+               RFID_UID_FILE, strerror(errno));
         return -1;
     }
 
@@ -168,7 +166,9 @@ static int is_authorized(const char *username, const char *uid)
     }
 
     if (ferror(file)) {
-        perror("Error reading authorized UID file");
+        syslog(LOG_ERR,
+               "Error reading authorized UID file: %s",
+               strerror(errno));
         result = -1;
     }
 
@@ -176,67 +176,6 @@ static int is_authorized(const char *username, const char *uid)
     fclose(file);
 
     return result;
-}
-
-static int log_event(const char *username,
-                     const char *uid,
-                     const char *status)
-{
-    int fd;
-    FILE *log_file;
-    time_t current_time;
-    struct tm timestamp;
-    char time_buffer[64];
-
-    fd = open(RFID_LOG_FILE,
-              O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
-              0600);
-
-    if (fd < 0) {
-        perror("Cannot open RFID log");
-        return -1;
-    }
-
-    log_file = fdopen(fd, "a");
-
-    if (log_file == NULL) {
-        perror("fdopen");
-        close(fd);
-        return -1;
-    }
-
-    current_time = time(NULL);
-
-    if (localtime_r(&current_time, &timestamp) == NULL) {
-        fclose(log_file);
-        return -1;
-    }
-
-    if (strftime(time_buffer, sizeof(time_buffer),
-                 "%Y-%m-%d %H:%M:%S %z",
-                 &timestamp) == 0) {
-        fclose(log_file);
-        return -1;
-    }
-
-    if (fprintf(log_file, "%s USER:%s UID:%s %s\n",
-                time_buffer, username, uid, status) < 0) {
-        fclose(log_file);
-        return -1;
-    }
-
-    if (fflush(log_file) != 0 || fsync(fd) != 0) {
-        perror("RFID log write");
-        fclose(log_file);
-        return -1;
-    }
-
-    if (fclose(log_file) != 0) {
-        perror("RFID log close");
-        return -1;
-    }
-
-    return 0;
 }
 
 int main(void)
@@ -253,36 +192,62 @@ int main(void)
     struct timespec start_time;
 
     /*
+     * Route application messages through syslog.
+     * LOG_AUTHPRIV is the authentication-related facility.
+     */
+    openlog("rc522-poll", LOG_PID, LOG_AUTHPRIV);
+
+    syslog(LOG_NOTICE, "RFID authentication helper started");
+
+    /*
      * PAM supplies PAM_USER to pam_exec-launched applications.
-     * Do not authenticate if the username is unavailable.
      */
     username = getenv("PAM_USER");
 
     if (username == NULL || username[0] == '\0') {
-        fprintf(stderr, "PAM username unavailable.\n");
+        syslog(LOG_ERR, "PAM username unavailable; authentication denied");
+        closelog();
         return EXIT_FAILURE;
     }
 
-    printf("RFID authentication required for %s.\n", username);
-    printf("Scan your RFID card...\n");
-    fflush(stdout);
+    syslog(LOG_INFO,
+           "RFID authentication required for user '%s'",
+           username);
+
+    syslog(LOG_INFO, "Waiting for RFID card");
 
     fd = open(RFID_DEVICE, O_RDONLY | O_CLOEXEC);
 
     if (fd < 0) {
 #if RFID_DEVICE_FALLBACK
-        printf("RFID reader unavailable; using default automatic entry.\n");
-        fflush(stdout);
+        syslog(LOG_NOTICE,
+               "RFID reader unavailable; using default automatic entry for user '%s'",
+               username);
+
+        syslog(LOG_NOTICE,
+               "Authentication granted through automatic-entry fallback");
+
+        closelog();
         return EXIT_SUCCESS;
 #else
-        perror("Cannot open RC522 device");
+        syslog(LOG_ERR,
+               "Cannot open RC522 device %s: %s",
+               RFID_DEVICE, strerror(errno));
+
+        closelog();
         return EXIT_FAILURE;
 #endif
     }
 
+    syslog(LOG_INFO, "RC522 device opened successfully");
+
     if (clock_gettime(CLOCK_MONOTONIC, &start_time) == -1) {
-        perror("clock_gettime");
+        syslog(LOG_ERR,
+               "clock_gettime failed: %s",
+               strerror(errno));
+
         close(fd);
+        closelog();
         return EXIT_FAILURE;
     }
 
@@ -293,17 +258,24 @@ int main(void)
         bytes_read = read(fd, buffer, sizeof(buffer) - 1);
 
         if (bytes_read < 0) {
+
             if (errno == EINTR)
                 continue;
 
-            perror("RC522 read");
+            syslog(LOG_ERR,
+                   "RC522 read error: %s",
+                   strerror(errno));
+
             close(fd);
+            closelog();
             return EXIT_FAILURE;
         }
 
         if (bytes_read == 0) {
-            fprintf(stderr, "RC522 returned no data.\n");
+            syslog(LOG_ERR, "RC522 returned no data");
+
             close(fd);
+            closelog();
             return EXIT_FAILURE;
         }
 
@@ -315,42 +287,54 @@ int main(void)
         }
 
         if (parse_uid(buffer, uid) != 0) {
-            fprintf(stderr, "Invalid RC522 response.\n");
+            syslog(LOG_WARNING, "Invalid RC522 response received");
+
             close(fd);
+            closelog();
             return EXIT_FAILURE;
         }
 
-        printf("RFID detected: %s\n", uid);
+        syslog(LOG_INFO,
+               "RFID card detected: user='%s', UID=%s",
+               username, uid);
 
         authorization = is_authorized(username, uid);
 
         if (authorization < 0) {
-            fprintf(stderr, "Authorization configuration unavailable.\n");
-            close(fd);
-            return EXIT_FAILURE;
-        }
+            syslog(LOG_ERR,
+                   "Authorization configuration unavailable; access denied");
 
-        if (log_event(username, uid,
-                      authorization ? "AUTHORIZED" : "REJECTED") != 0) {
-            fprintf(stderr, "Authentication denied: logging unavailable.\n");
             close(fd);
+            closelog();
             return EXIT_FAILURE;
         }
 
         close(fd);
 
         if (authorization) {
-            printf("Access granted.\n");
+            syslog(LOG_NOTICE,
+                   "Access granted: user='%s', UID=%s",
+                   username, uid);
+
+            closelog();
             return EXIT_SUCCESS;
         }
 
-        printf("Access denied.\n");
+        syslog(LOG_WARNING,
+               "Access denied: user='%s', UID=%s is not authorized",
+               username, uid);
+
+        closelog();
         return EXIT_FAILURE;
     }
 
     close(fd);
 
-    printf("Authentication timed out.\n");
+    syslog(LOG_WARNING,
+           "RFID authentication timed out for user '%s'",
+           username);
 
+    closelog();
     return EXIT_FAILURE;
 }
+
